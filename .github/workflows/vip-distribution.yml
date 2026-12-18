@@ -1,0 +1,200 @@
+# The VI package distribution: a reusable workflow that builds a VI package (.vip) from a .vipb build spec, or an
+# NI package (.nipkg) from a .pbs solution, with the VIPM CLI of a Windows runner that carries LabVIEW, and offers
+# the package, its bill of materials and SHA256SUMS as the artifact `vip` for the calling workflow to attach to a release.
+# A VI package (.vipb) build also writes the package's bill of materials, a CycloneDX 1.5 JSON document: the package with its
+# sha256, the spec and the checked-out commit, and each package it requires, taken from the inventory the VIPM CLI lists for
+# the LabVIEW version of the build (`.github/scripts/sbom-report.py`, after the artifact contract of VITechnologies/
+# SandboxSBOMReporting). The bill of materials is a second file of the artifact and a line of SHA256SUMS; it needs Python 3.
+# An NI package (.pbs) build writes no bill of materials.
+# Why a Windows runner: the native Windows host is the route the README verifies for a `.vip` today; the build
+# inside a Windows container makes no progress (README), and on GitHub's hosted Linux runner the owner's build of
+# VIT-Super-Network-Streams in the NI LabVIEW container failed at its build step in five runs of October 2026.
+# GitHub's hosted runners carry neither LabVIEW nor VIPM, so the caller names a runner by its labels. The default
+# labels name a self-hosted Windows runner that carries both; a repository without such a runner has no run of the
+# job (the job waits for a runner).
+name: vip distribution
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "The commit, branch or tag that holds the build spec"
+        type: string
+        required: true
+      spec:
+        description: "The path of the build spec at that ref (.vipb for a VI package, .pbs for an NI package)"
+        type: string
+        required: true
+      runner-labels:
+        description: "A JSON array of the labels of the runner that carries LabVIEW and VIPM"
+        type: string
+        required: false
+        default: '["self-hosted", "Windows", "X64", "labview-vipm"]'
+      labview-version:
+        description: "The LabVIEW version year passed to the build (--labview-version)"
+        type: string
+        required: false
+        default: "2026"
+      labview-bitness:
+        description: "The LabVIEW bitness passed to the build (--labview-bitness)"
+        type: string
+        required: false
+        default: "64"
+    outputs:
+      package:
+        description: "The file name of the built package"
+        value: ${{ steps.build.outputs.package }}
+      sha256:
+        description: "The sha256 of the built package"
+        value: ${{ steps.build.outputs.sha256 }}
+      sbom:
+        description: "The file name of the bill of materials of the VI package (empty for an NI package)"
+        value: ${{ steps.sbom.outputs.sbom }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build the package of the build spec
+    # The labels name a runner that has LabVIEW and the VIPM CLI installed (a
+    # self-hosted Windows runner); a hosted runner has neither. A run whose
+    # labels no online runner carries waits in the queue until one comes
+    # online or the run is cancelled.
+    runs-on: ${{ fromJSON(inputs.runner-labels) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      package: ${{ steps.build.outputs.package }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+      sbom: ${{ steps.sbom.outputs.sbom }}
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: "The build spec is a file of the checkout (.vipb or .pbs) and the VIPM CLI answers its version"
+        id: tools
+        env:
+          SPEC: ${{ inputs.spec }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:SPEC -PathType Leaf)) { throw "the build spec $env:SPEC is not a file of the checkout" }
+          if ($env:SPEC -notmatch '\.(vipb|pbs)$') { throw "the build spec $env:SPEC is neither a .vipb nor a .pbs file" }
+          $vipm = Get-Command vipm -ErrorAction SilentlyContinue
+          if (-not $vipm) { throw 'vipm is not on the PATH of this runner: the job needs a Windows runner with LabVIEW and VIPM installed' }
+          $version = (& $vipm.Source --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "vipm --version ended with exit $LASTEXITCODE" }
+          if ($version -notmatch '^vipm (\S+)$') { throw "vipm --version answered '$version', not 'vipm <version>'" }
+          Write-Output "vipm: $version"
+          Write-Output "vipm-version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+      # VIPM Pro is activated on the runner by its owner before the first run
+      # (the CLI takes the three activation values as command arguments only,
+      # which a workflow log and a process list would expose); the workflow
+      # reads no secret.
+      - name: "Refresh the package list"
+        env:
+          VIPM_NONINTERACTIVE: "1"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & vipm refresh
+          if ($LASTEXITCODE -ne 0) { throw "vipm refresh ended with exit $LASTEXITCODE" }
+      - name: "Build the package (the build arguments of the extension's default buildArgs: the spec, the LabVIEW version and bitness, progress and verbose output)"
+        id: build
+        env:
+          SPEC: ${{ inputs.spec }}
+          LABVIEW_VERSION: ${{ inputs.labview-version }}
+          LABVIEW_BITNESS: ${{ inputs.labview-bitness }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extension = [System.IO.Path]::GetExtension($env:SPEC)
+          $artifact = if ($extension -eq '.vipb') { '.vip' } else { '.nipkg' }
+          $before = @(Get-ChildItem -Path (Split-Path -Parent $env:SPEC) -Filter "*$artifact" -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          & vipm build $env:SPEC --labview-version $env:LABVIEW_VERSION --labview-bitness $env:LABVIEW_BITNESS --show-progress --verbose
+          if ($LASTEXITCODE -ne 0) { throw "vipm build ended with exit $LASTEXITCODE" }
+          $after = @(Get-ChildItem -Path (Split-Path -Parent $env:SPEC) -Filter "*$artifact" -File | Where-Object { $before -notcontains $_.FullName })
+          if ($after.Count -ne 1) { throw "exactly one new $artifact file is expected beside the build spec, found $($after.Count)" }
+          $package = $after[0]
+          New-Item -ItemType Directory -Force -Path $env:RUNNER_TEMP\package | Out-Null
+          $target = Join-Path $env:RUNNER_TEMP "package\$($package.Name)"
+          Move-Item -LiteralPath $package.FullName -Destination $target
+          $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $($package.Name)"
+          [System.IO.File]::WriteAllText("$env:RUNNER_TEMP\package\SHA256SUMS", "$line`n")
+          Write-Output "package=$($package.Name)" >> $env:GITHUB_OUTPUT
+          Write-Output "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - name: "Python 3 for the bill of materials"
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - name: "Write the bill of materials of the VI package (CycloneDX 1.5): the package with its sha256, the spec and the checked-out commit, and each package it requires from the inventory VIPM lists for the LabVIEW version of the build"
+        id: sbom
+        env:
+          SPEC: ${{ inputs.spec }}
+          LABVIEW_VERSION: ${{ inputs.labview-version }}
+          VIPM_VERSION: ${{ steps.tools.outputs.vipm-version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([System.IO.Path]::GetExtension($env:SPEC) -ne '.vipb') {
+            Write-Output 'an NI package has no bill of materials in this workflow'
+            Write-Output "sbom=" >> $env:GITHUB_OUTPUT
+            return
+          }
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { throw 'python is not on the PATH of this runner: the bill of materials needs Python 3' }
+          $package = @(Get-ChildItem -Path "$env:RUNNER_TEMP\package" -Filter '*.vip' -File)
+          if ($package.Count -ne 1) { throw "exactly one .vip is expected in the package folder, found $($package.Count)" }
+          $inventory = "$env:RUNNER_TEMP\inventory.json"
+          & vipm list --installed --labview-version $env:LABVIEW_VERSION --json | Out-File -LiteralPath $inventory -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw "vipm list --installed ended with exit $LASTEXITCODE" }
+          $sbomName = "$($package[0].BaseName).cdx.json"
+          $sbomPath = "$env:RUNNER_TEMP\package\$sbomName"
+          $revision = (git rev-parse HEAD).Trim()
+          $packagePath = $package[0].FullName
+          & python .github/scripts/sbom-report.py build --vip "$packagePath" --inventory "$inventory" --vipb "$env:SPEC" --revision "$revision" --repo "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" --vipm-version "$env:VIPM_VERSION" --output "$sbomPath"
+          if ($LASTEXITCODE -ne 0) { throw "sbom-report.py build ended with exit $LASTEXITCODE" }
+          & python .github/scripts/sbom-report.py check "$sbomPath"
+          if ($LASTEXITCODE -ne 0) { throw "sbom-report.py check ended with exit $LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $sbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::AppendAllText("$env:RUNNER_TEMP\package\SHA256SUMS", "$hash  $sbomName`n")
+          Write-Output "sbom=$sbomName" >> $env:GITHUB_OUTPUT
+      # The package folder is flat (every file was moved or written there by name), so
+      # a line of SHA256SUMS names one file by its name alone; a name that stands on
+      # two lines is refused, and so is a line whose file is missing or differs.
+      - name: "Every file of the package folder is read back against its line of SHA256SUMS (the built package among them, against the hash the build step recorded)"
+        env:
+          PACKAGE: ${{ steps.build.outputs.package }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = @(Get-Content -LiteralPath "$env:RUNNER_TEMP\package\SHA256SUMS" | Where-Object { $_.Trim() })
+          if ($lines.Count -lt 1) { throw 'SHA256SUMS is empty' }
+          $names = @($lines | ForEach-Object { ($_ -split '\s+', 2)[1].Trim() })
+          if (@($names | Select-Object -Unique).Count -ne $names.Count) { throw 'a file name stands on two lines of SHA256SUMS' }
+          $files = @(Get-ChildItem -Path "$env:RUNNER_TEMP\package" -File | Where-Object Name -ne 'SHA256SUMS')
+          if ($files.Count -ne $lines.Count) { throw "SHA256SUMS names $($lines.Count) files and the package folder holds $($files.Count)" }
+          $packageLines = @($lines | Where-Object { ($_ -split '\s+', 2)[1].Trim() -eq $env:PACKAGE })
+          if ($packageLines.Count -ne 1) { throw "SHA256SUMS names the built package $($packageLines.Count) times, once is expected" }
+          if (($packageLines[0] -split '\s+', 2)[0] -ne $env:SHA256) { throw "the SHA256SUMS line of the built package does not hold the hash the build step recorded" }
+          foreach ($line in $lines) {
+            $parts = $line -split '\s+', 2
+            $file = $files | Where-Object Name -eq $parts[1].Trim()
+            if (-not $file) { throw "SHA256SUMS names $($parts[1]) which is not in the package folder" }
+            $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0]) { throw "the file $($file.Name) does not match its SHA256SUMS line" }
+            Write-Output "checked: $($file.Name) $actual"
+          }
+      - name: "Upload the artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: vip
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
