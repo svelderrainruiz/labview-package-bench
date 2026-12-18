@@ -1,0 +1,74 @@
+# Every published release of this repository is checked once, read-only, when it is published:
+# the tag is an annotated tag whose SSH signature is made by the release signer's key (git tag -v against the key the
+# repository holds as its variable RELEASE_SIGNERS, set by its owner), and the release is published and immutable at the
+# commit of its tag. This workflow writes nothing and executes no file of any branch.
+name: release verify
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-verify-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify the published release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "The tag is an annotated tag whose SSH signature is made by the release signer's key (git tag -v: exit 0 only for a good signature)"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          SSH_AUTH_SOCK: ""
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          test "$(git cat-file -t "$TAG")" = tag
+          git cat-file tag "$TAG" | grep -q -- '-----BEGIN SSH SIGNATURE-----'
+          test -n "$RELEASE_SIGNERS"
+          # the line of allowed signers is written without any carriage return the repository setting may hold
+          printf '%s\n' "$RELEASE_SIGNERS" | tr -d '\r' > "$RUNNER_TEMP/allowed_signers"
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
+            tag -v "$TAG" > "$RUNNER_TEMP/tag-verify.txt" 2>&1 \
+            || { cat "$RUNNER_TEMP/tag-verify.txt"; exit 1; }
+          cat "$RUNNER_TEMP/tag-verify.txt"
+      - id: release
+        name: The release is published, immutable, at the commit of its tag
+        env:
+          # the token of the job, granted contents: read only by this workflow and this job
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # id, draft flag, immutable flag, target commit: one per line, printed by the script
+          # the endpoint of a release by its tag name answers a published release only: a draft is not found
+          # the script stops with an exit code other than 0 when the API answers another status than 200
+          set +e
+          release="$(python .github/scripts/release-read.py "$TAG" "$RUNNER_TEMP/release.json")"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "the release of the tag was not read: release-read.py exit $status" >&2
+            exit 1
+          fi
+          mapfile -t lines <<<"$release"
+          test "${#lines[@]}" = 4 || { echo "the release of the tag was not read as one published release" >&2; exit 1; }
+          test "${lines[1]}" = false
+          test "${lines[2]}" = true
+          test "${lines[3]}" = "$(git rev-parse --verify "$TAG^{commit}")"
+          echo "id=${lines[0]}" >> "$GITHUB_OUTPUT"
