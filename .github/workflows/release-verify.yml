@@ -1,0 +1,131 @@
+# Every published release of this repository is checked once, read-only, when it is published:
+# the tag is an annotated tag whose SSH signature is made by the release signer's key (git tag -v against the key the
+# repository holds as its variable RELEASE_SIGNERS, set by its owner), and the release is published and immutable at the
+# commit of its tag; the release carries SHA256SUMS and one .vsix file that matches its line; the manifest of the package names the
+# publisher, the id and the version of package.json at the commit of the tag. This workflow writes nothing
+name: release verify
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-verify-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify the published release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "The tag is an annotated tag whose SSH signature is made by the release signer's key (git tag -v: exit 0 only for a good signature)"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          SSH_AUTH_SOCK: ""
+        run: |
+          set -euo pipefail
+          # the tools this step reads with, one line
+          for tool in gh unzip jq sha256sum base64 awk grep; do
+            command -v "$tool" > /dev/null || { echo "missing tool: $tool" >&2; exit 1; }
+          done
+          test -n "$TAG"
+          test "$(git cat-file -t "$TAG")" = tag
+          git cat-file tag "$TAG" | grep -q -- '-----BEGIN SSH SIGNATURE-----'
+          test -n "$RELEASE_SIGNERS"
+          # the line of allowed signers is written without any carriage return the repository setting may hold
+          printf '%s\n' "$RELEASE_SIGNERS" | tr -d '\r' > "$RUNNER_TEMP/allowed_signers"
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
+            tag -v "$TAG" > "$RUNNER_TEMP/tag-verify.txt" 2>&1 \
+            || { cat "$RUNNER_TEMP/tag-verify.txt"; exit 1; }
+          cat "$RUNNER_TEMP/tag-verify.txt"
+      - id: release
+        name: The release is published, immutable, at the commit of its tag
+        env:
+          # the token of the job, granted contents: read only by this workflow and this job
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # id, draft flag, immutable flag, target commit: one per line, printed by the script
+          # the endpoint of a release by its tag name answers a published release only: a draft is not found
+          # the script stops with an exit code other than 0 when the API answers another status than 200
+          set +e
+          release="$(python .github/scripts/release-read.py "$TAG" "$RUNNER_TEMP/release.json")"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "the release of the tag was not read: release-read.py exit $status" >&2
+            exit 1
+          fi
+          mapfile -t lines <<<"$release"
+          test "${#lines[@]}" = 4 || { echo "the release of the tag was not read as one published release" >&2; exit 1; }
+          test "${lines[1]}" = false
+          test "${lines[2]}" = true
+          test "${lines[3]}" = "$(git rev-parse --verify "$TAG^{commit}")"
+          echo "id=${lines[0]}" >> "$GITHUB_OUTPUT"
+      - name: "The release carries SHA256SUMS and one .vsix file; the file matches its SHA256SUMS line; its manifest names the publisher, the id and the version of package.json at the tag's commit"
+        env:
+          # the token of the job, granted contents: read only by this workflow and this job
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          ID: ${{ steps.release.outputs.id }}
+        run: |
+          set -euo pipefail
+          grep -Eqx '[0-9]+' <<<"$ID"
+          sha="$(git rev-parse --verify "$TAG^{commit}")"
+          rm -rf "$RUNNER_TEMP/assets"
+          mkdir -p "$RUNNER_TEMP/assets"
+          # id, size and name in base64 (so a name can hold any character) of each asset: three lines per asset
+          gh api "repos/$GH_REPO/releases/$ID" --jq '.assets[] | (.id | tostring), (.size | tostring), (.name | @base64)' > "$RUNNER_TEMP/assets.txt" \
+            || { echo "the assets of the release were not read: the API answered an error" >&2; exit 1; }
+          mapfile -t a < "$RUNNER_TEMP/assets.txt"
+          test $(( ${#a[@]} % 3 )) -eq 0
+          # the release carries exactly two assets: SHA256SUMS and the one package
+          test $(( ${#a[@]} / 3 )) -eq 2
+          sums=0
+          packages=0
+          for (( k = 0; k < ${#a[@]}; k += 3 )); do
+            name="$(printf '%s' "${a[k+2]}" | base64 -d)"
+            case "$name" in
+              SHA256SUMS) sums=$(( sums + 1 )) ;;
+              *.vsix) packages=$(( packages + 1 )) ;;
+            esac
+            gh api "repos/$GH_REPO/releases/assets/${a[k]}" -H "Accept: application/octet-stream" > "$RUNNER_TEMP/assets/$name" \
+              || { echo "an asset was not downloaded: the API answered an error" >&2; exit 1; }
+            test "$(wc -c < "$RUNNER_TEMP/assets/$name")" = "${a[k+1]}"
+          done
+          test "$sums" -eq 1
+          test "$packages" -eq 1
+          (cd "$RUNNER_TEMP/assets" && sha256sum --check --strict SHA256SUMS)
+          mapfile -t v < <(cd "$RUNNER_TEMP/assets" && ls -- *.vsix)
+          test "${#v[@]}" -eq 1
+          package="$RUNNER_TEMP/assets/${v[0]}"
+          unzip -Z1 -- "$package" > "$RUNNER_TEMP/listing"
+          # the manifest and the package file of the extension are entries of the package
+          grep -q '^extension.vsixmanifest$' "$RUNNER_TEMP/listing"
+          grep -q '^extension/package.json$' "$RUNNER_TEMP/listing"
+          # the three values of package.json at the tag's commit, read by git alone (publisher, name, version)
+          mapfile -t e < <(git show "$sha:package.json" | jq -r '.publisher, .name, .version')
+          test "${#e[@]}" -eq 3
+          manifest="$(unzip -p -- "$package" extension.vsixmanifest)"
+          grep -qF "Publisher=\"${e[0]}\"" <<<"$manifest"
+          grep -qF "Id=\"${e[1]}\"" <<<"$manifest"
+          grep -qF "Version=\"${e[2]}\"" <<<"$manifest"
+          test "$(unzip -p -- "$package" extension/package.json | jq -r .version)" = "${e[2]}"
+          echo "verified: release $TAG at $sha, immutable, SHA256SUMS and one package, the package names publisher ${e[0]} and version ${e[2]}"
+          exit 0

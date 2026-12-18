@@ -1,0 +1,496 @@
+# A release of this repository carries the extension package built from its released commit: one .vsix file and
+# SHA256SUMS (one line). No job of this workflow creates, signs or pushes a tag: the tag is signed and pushed by the
+# operator before the publication (a draft release makes no tag).
+# Dispatched with action = candidate (build and check the package of a commit; read-only), draft (create the draft
+# release of the tag the dispatch names, at the commit it names, with the package and the notes file it names) or
+# publish (build the package again, compare it with the draft's asset and publish the release).
+# On a pull request that changes one of the three workflow files, the package manifest, the publish ignore file or
+# the publish guard, the package job and a YAML parse of the three workflow files run: the pull request carries the
+# proof of the workflow, and a dispatch cannot (a dispatched workflow runs the file of the default branch).
+# Every job checks out the head of the default branch with the full history of every branch and tag; the released
+# commit and the tag are read from that history. A tag given as the input tag names the released commit and must be
+# an annotated tag whose SSH signature is good (git tag -v).
+# Precondition of the actions draft and publish: the repository variable RELEASE_SIGNERS holds the release signer's
+# public key line in the form of an allowed signers file ("<name> ssh-ed25519 <key>"), set by the owner of the
+# repository (gh variable set RELEASE_SIGNERS --body "<line>" --repo <owner>/<repository>); a run of either action
+# ends with a message while the variable is empty, because a tag whose signature nobody can verify is not released.
+# The action candidate and the run on a pull request need no variable.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "candidate: build and check the package of a commit; draft: create the draft release at a commit; publish: publish the draft"
+        type: choice
+        options: [candidate, draft, publish]
+        required: true
+      commit:
+        description: "The released commit (a full 40-character SHA, on a branch or a tag of the repository). Empty: the head of the default branch."
+        type: string
+        required: false
+        default: ""
+      tag:
+        description: "The release tag (vX.Y.Z), required for the actions draft and publish: a run of either action ends with a message when the tag is empty; the commit the tag names is the released commit"
+        type: string
+        required: false
+        default: ""
+      notes:
+        description: "For draft: the path of the release notes file, read at the released commit"
+        type: string
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-verify.yml
+      - .github/workflows/vip-distribution.yml
+      - package.json
+      - .vscodeignore
+      - scripts/guardPublishSecrets.js
+
+permissions:
+  contents: read
+
+concurrency:
+  # One tag is released by one run at a time: the draft and the publish action of a tag share the group of
+  # that tag, so one waits for the other (the read-back of a draft refuses a second draft of its tag). A
+  # dispatch of the candidate action, which names no tag, and the runs of one pull request (its head
+  # branch) wait for each other in their own group; no run is ever cancelled.
+  group: release-${{ inputs.tag || inputs.action || github.head_ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: build and check the extension package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "Set up Node 24"
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: "The repository variable RELEASE_SIGNERS holds the release signer's public key line (the precondition of a run that names a tag: a tag whose signature nobody can verify is not released)"
+        if: inputs.tag != ''
+        env:
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNERS}" ]; then
+            echo "the repository variable RELEASE_SIGNERS is empty: the owner of the repository sets it to the public key line of the release signer (gh variable set RELEASE_SIGNERS --body \"<name> ssh-ed25519 <key>\" --repo $GH_REPOSITORY)" >&2
+            exit 1
+          fi
+          printf '%s\n' "$RELEASE_SIGNERS" > "$RUNNER_TEMP/allowed_signers"
+      - name: "A tag given as input is an annotated tag whose SSH signature is good for a key of the repository variable RELEASE_SIGNERS (git in its ssh format, the allowed signers file)"
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          SSH_AUTH_SOCK: ""
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          if [ "$(git cat-file -t "$TAG" 2>/dev/null)" != tag ]; then
+            echo "$TAG is not an annotated tag of this checkout, which fetches every tag" >&2
+            exit 1
+          fi
+          # The tag object must carry an SSH signature (the release tags of this repository are signed with an SSH
+          # key; the verification below reads SSH signatures only, against the allowed signers file): a tag object
+          # without an SSH signature block, signed with OpenPGP or not signed, is refused here with a message.
+          git cat-file -p "$TAG^{tag}" | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----' \
+            || { echo "the tag object $TAG carries no SSH signature (this workflow verifies SSH-signed tags only)" >&2; exit 1; }
+          # the two -c options set the ssh signature format and the allowed signers file for this one command; no
+          # global git configuration is read or written (git 2.34 or later reads SSH signatures; the runner's git is listed).
+          # A verification reads the public key of the allowed signers file only: no private key, no SSH agent (SSH_AUTH_SOCK is
+          # empty for this step) and no known_hosts entry is read or needed.
+          git --version
+          # the exit status of git tag -v alone decides (0: the signature is good for a key of the file; 1: any other
+          # case); its output is printed, so the reason of a refusal stands in the log
+          if git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
+            tag -v "$TAG" > "$RUNNER_TEMP/tag-verify.txt" 2>&1; then
+            cat "$RUNNER_TEMP/tag-verify.txt"
+            echo "the tag $TAG carries a good SSH signature for a key of the repository variable RELEASE_SIGNERS"
+          else
+            cat "$RUNNER_TEMP/tag-verify.txt" >&2
+            echo "git tag -v refused the signature of the tag $TAG (status $?): no key of RELEASE_SIGNERS signed it, or the tag is not annotated" >&2
+            exit 1
+          fi
+      - name: "The commit this run releases (the commit an input tag names; otherwise an empty input means the head of the default branch)"
+        id: sha
+        env:
+          COMMIT: ${{ inputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TAG" ]; then
+            sha="$(git rev-parse --verify "$TAG^{commit}" 2>/dev/null)" || { echo "the tag $TAG names no commit of this checkout" >&2; exit 1; }
+          else
+            sha="${COMMIT:-$(git rev-parse HEAD)}"
+          fi
+          git cat-file -e "$sha^{commit}" 2> /dev/null \
+            || { echo "the released commit $sha is not a commit of this checkout (a full 40-character SHA on a branch or a tag of the repository is expected)" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: "The gates of the released commit (type-check and tests in a worktree of that commit)"
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/released" "$SHA"
+          cd "$RUNNER_TEMP/released"
+          npm ci
+          npm run check
+          npm test
+      - name: "Build the package (the publish guard and the compile run as the vscode:prepublish script of vsce package, which writes one .vsix file into the worktree)"
+        id: build
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/released"
+          # the guard of the publish refuses a file that holds a credential before the package is built
+          # --no-dependencies: package.json declares no runtime dependency (no dependencies field), so nothing is left out;
+          # the flag spares the package the listing of npm, which vsce uses to find the folders to pack
+          # (measured 18 December 2026: with the lockfile present on this workstation the listing came back empty and the build failed)
+          ./node_modules/.bin/vsce package --no-dependencies
+          shopt -s nullglob
+          vsix=( "$RUNNER_TEMP"/released/*.vsix )
+          test "${#vsix[@]}" = 1 || { echo "one .vsix file is expected in the worktree, found ${#vsix[@]}" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/package"
+          mv "${vsix[0]}" "$RUNNER_TEMP/package/"
+          cd "$RUNNER_TEMP/package"
+          # one line: the sha256 and the file name (sha256sum writes two spaces between them; the file ends with a new line)
+          sha256sum -- *.vsix > SHA256SUMS
+          echo "name=$(basename -- "${vsix[0]}")" >> "$GITHUB_OUTPUT"
+      - name: "Check the package: its manifest names the publisher and the version of package.json at the released commit, and it ships no source, test, container or repository file"
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+          VSIX: ${{ steps.build.outputs.name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/package"
+          test -s "$VSIX"
+          # the three values of the released commit's package.json, one per line
+          node -e 'const p = require(process.argv[1] + "/package.json"); console.log(p.publisher); console.log(p.name); console.log(p.version)' "$RUNNER_TEMP/released" > "$RUNNER_TEMP/expected"
+          mapfile -t e < "$RUNNER_TEMP/expected"
+          manifest="$(unzip -p -- "$VSIX" extension.vsixmanifest)"
+          # the Identity element of the manifest carries the three values as attributes
+          grep -q "Publisher=\"${e[0]}\"" <<<"$manifest"
+          grep -q "Id=\"${e[1]}\"" <<<"$manifest"
+          grep -q "Version=\"${e[2]}\"" <<<"$manifest"
+          # the package.json inside the package names the same version
+          test "$(unzip -p -- "$VSIX" extension/package.json | jq -r .version)" = "${e[2]}"
+          # the listing of the package (one line per entry) names no file of the sources, tests, container assets, scripts or workflows: the ignore file of the publish keeps them out
+          unzip -Z1 -- "$VSIX" > "$RUNNER_TEMP/listing"
+          while IFS= read -r entry; do
+            case "$entry" in
+              extension/src/*|extension/tests/*|extension/docker/*|extension/scripts/*|extension/.github/*)
+                echo "the package ships $entry, a file that the publish ignore file keeps out" >&2
+                exit 1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/listing"
+          grep -q '^extension.vsixmanifest$' "$RUNNER_TEMP/listing"
+          grep -q '^extension/package.json$' "$RUNNER_TEMP/listing"
+          (cd "$RUNNER_TEMP/package" && sha256sum --check --strict SHA256SUMS)
+          echo "checked: $VSIX, publisher ${e[0]}, version ${e[2]}, $(wc -l < "$RUNNER_TEMP/listing") entries"
+      - name: "Upload the artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: create the draft release
+    if: inputs.action == 'draft'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the draft release and upload its two files
+    steps:
+      - name: "The commit the package job names is a full 40-character SHA"
+        env:
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          grep -Eqx '[0-9a-f]{40}' <<<"$COMMIT" \
+            || { echo "the package job names the released commit as '$COMMIT', not a full 40-character SHA: nothing is done in this job" >&2; exit 1; }
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.package.outputs.sha }}
+          persist-credentials: false
+      - name: "Download the artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - name: The checkout is the released commit
+        env:
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT" \
+            || { echo "the checkout is $(git rev-parse HEAD), not the released commit $COMMIT: nothing is done in this job" >&2; exit 1; }
+      - name: Create the draft release of the tag at the commit (a draft release makes no tag)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          NOTES: ${{ inputs.notes }}
+          PACKAGE: ${{ runner.temp }}/package
+          RUN_ID: ${{ github.run_id }}
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG" || { echo "the draft action names no tag: the dispatch's input tag is empty" >&2; exit 1; }
+          test -n "$NOTES"
+          test -f "$NOTES"
+          shopt -s nullglob
+          vsix=( "$PACKAGE"/*.vsix )
+          test "${#vsix[@]}" = 1
+          # The notes of the draft end with one line the publish job reads back: the run that creates the draft and
+          # the SHA-256 of the .vsix uploaded here (an HTML comment: the release page does not show it).
+          { cat -- "$NOTES"; printf '\n<!-- labview-package-bench release: run %s, package sha256 %s -->\n' "$RUN_ID" "$(sha256sum -- "${vsix[0]}" | cut -d' ' -f1)"; } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --draft --target "$COMMIT" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${vsix[0]}" "$PACKAGE/SHA256SUMS"
+      # The release is read back in the list, which shows drafts to this token; releases/tags/{tag} returns no draft.
+      - name: "Read back: one draft release of the tag with two assets"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The list is read to its end (gh follows the links of the pages: every page but the last holds the
+          # page size of 100 entries) and the drafts of the tag are then taken out of it.
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -e '([.[] | length]) as $pages | ($pages | length) > 0 and ($pages[0:-1] | all(.[]; . == 100))' "$RUNNER_TEMP/releases.json" > /dev/null \
+            || { echo "the list of the releases was not read to its end (pages of $(jq -c '[.[] | length]' "$RUNNER_TEMP/releases.json") entries)" >&2; exit 1; }
+          release="$(jq -c --arg tag "$TAG" '[.[][] | select(.draft == true and .tag_name == $tag) | {tag_name, draft, target_commitish, assets: [.assets[].name]}]' "$RUNNER_TEMP/releases.json")"
+          test "$(jq 'length' <<<"$release")" = 1 \
+            || { echo "exactly one draft of the tag $TAG is required after the step before created one" >&2; exit 1; }
+          test "$(jq '.[0].assets | length' <<<"$release")" = 2
+          tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha 2> /dev/null || true)"
+          if [ -n "$tagged" ]; then
+            test "$tagged" = "$COMMIT"
+            echo "draft $TAG at $COMMIT (its tag), two assets"
+          else
+            test "$(jq -r .target_commitish <<<"$release")" = "$COMMIT"
+            echo "draft $TAG at $COMMIT (no tag yet), two assets"
+          fi
+
+  publish:
+    name: check the draft against a fresh package and publish it
+    if: inputs.action == 'publish'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # read the draft, set its draft flag to false
+    steps:
+      - name: "The commit the package job names is a full 40-character SHA"
+        env:
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          grep -Eqx '[0-9a-f]{40}' <<<"$COMMIT" \
+            || { echo "the package job names the released commit as '$COMMIT', not a full 40-character SHA: nothing is done in this job" >&2; exit 1; }
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.package.outputs.sha }}
+          persist-credentials: false
+      - name: The checkout is the released commit
+        env:
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT" \
+            || { echo "the checkout is $(git rev-parse HEAD), not the released commit $COMMIT: nothing is done in this job" >&2; exit 1; }
+      - name: "Download the artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+      - name: "The release is a draft of the tag, with two assets, at the commit the tag names (or at the released commit when no tag exists yet)"
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ needs.package.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG" || { echo "the publish action names no tag: the dispatch's input tag is empty" >&2; exit 1; }
+          # The list is read to its end (gh follows the links of the pages: every page but the last holds the
+          # page size of 100 entries) and the releases of the tag are then taken out of it.
+          gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -e '([.[] | length]) as $pages | ($pages | length) > 0 and ($pages[0:-1] | all(.[]; . == 100))' "$RUNNER_TEMP/releases.json" > /dev/null \
+            || { echo "the list of the releases was not read to its end (pages of $(jq -c '[.[] | length]' "$RUNNER_TEMP/releases.json") entries)" >&2; exit 1; }
+          release="$(jq -r --arg tag "$TAG" '.[][] | select(.tag_name == $tag) | (.id | tostring), (.draft | tostring), (.target_commitish | tostring), (.assets | length | tostring)' "$RUNNER_TEMP/releases.json")"
+          mapfile -t lines <<<"$release"
+          test "${#lines[@]}" = 4 || { echo "the tag names $(( ${#lines[@]} / 4 )) releases, exactly one is required: the drafts left by earlier runs of this tag are deleted by the owner (gh release delete <tag> --repo <owner>/<repository>)" >&2; exit 1; }
+          test "${lines[1]}" = true
+          test "${lines[3]}" = 2
+          # The release is read once more by its id, in one request of four lines: the id of the answer must be the
+          # id asked for (the answer is the release of that id, not a line of a list), the tag it names must be the
+          # dispatch's input tag, its target must be the released commit (the commit the package job built) and its
+          # author must be github-actions[bot], the login of the token of this workflow's runs: the draft job of this
+          # workflow creates the draft with it. A draft made by any other account (a person's hand, another token) is
+          # never published by this run, whoever dispatched it; the package is compared in the steps that follow.
+          gh api "repos/$GH_REPO/releases/${lines[0]}" > "$RUNNER_TEMP/draft.json"
+          mapfile -t byid < <(jq -r '(.id | tostring), .tag_name, (.target_commitish | tostring), (.author.login | tostring)' "$RUNNER_TEMP/draft.json")
+          test "${#byid[@]}" = 4
+          test "${byid[0]}" = "${lines[0]}" \
+            || { echo "the answer of the request for the release ${lines[0]} names the id ${byid[0]}: nothing is published" >&2; exit 1; }
+          test "${byid[1]}" = "$TAG" \
+            || { echo "the release ${lines[0]} names another tag than the dispatch's input $TAG: nothing is published" >&2; exit 1; }
+          test "${byid[2]}" = "$COMMIT" \
+            || { echo "the release ${lines[0]} targets ${byid[2]}, not the released commit $COMMIT: nothing is published" >&2; exit 1; }
+          test "${byid[3]}" = "github-actions[bot]" \
+            || { echo "the release ${lines[0]} was made by ${byid[3]}, not by the draft job of this workflow (the login github-actions[bot] of its token): nothing is published" >&2; exit 1; }
+          # The remote is asked for the lines a tag gives: an annotated tag gives two (the tag object, then the
+          # commit it names, whose reference ends in ^{}); a light tag gives one line, the commit.
+          tag_refs="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          tagged="$(awk -v peeled="refs/tags/$TAG^{}" '$2 == peeled { print $1 }' <<<"$tag_refs")"
+          tagged="${tagged:-$(awk -v plain="refs/tags/$TAG" '$2 == plain { print $1 }' <<<"$tag_refs")}"
+          if [ -n "$tagged" ]; then
+            test "$tagged" = "$COMMIT" \
+              || { echo "the tag $TAG names the commit $tagged, not the released commit $COMMIT: nothing is published" >&2; exit 1; }
+          fi
+          echo "id=${lines[0]}" >> "$GITHUB_OUTPUT"
+      - name: "The two assets of the draft agree: the digest GitHub holds for the .vsix asset is the digest of its downloaded bytes, the SHA256SUMS asset names it, and the notes of the draft name it and the run that created the draft"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ID: ${{ steps.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          grep -Eqx '[0-9]+' <<<"$ID"
+          gh api "repos/$GH_REPO/releases/$ID" > "$RUNNER_TEMP/draft.json"
+          # four lines: the id, the name and the digest of the one .vsix asset; the id of the one SHA256SUMS asset
+          jq -r '(.assets[] | select(.name | endswith(".vsix")) | (.id | tostring), .name, (.digest // "")), (.assets[] | select(.name == "SHA256SUMS") | (.id | tostring))' "$RUNNER_TEMP/draft.json" > "$RUNNER_TEMP/draft-assets.txt"
+          mapfile -t a < "$RUNNER_TEMP/draft-assets.txt"
+          test "${#a[@]}" = 4 || { echo "the release $ID gives ${#a[@]} lines for its two assets (one .vsix, one SHA256SUMS), four are required: nothing is published" >&2; exit 1; }
+          # The digest is required: GitHub names the SHA-256 of every uploaded asset.
+          grep -Eqx 'sha256:[0-9a-f]{64}' <<<"${a[2]}" \
+            || { echo "GitHub names no sha256 digest for the asset ${a[1]} of the release $ID (read: '${a[2]}'): nothing is published" >&2; exit 1; }
+          gh api "repos/$GH_REPO/releases/assets/${a[0]}" -H "Accept: application/octet-stream" > "$RUNNER_TEMP/draft.vsix"
+          gh api "repos/$GH_REPO/releases/assets/${a[3]}" -H "Accept: application/octet-stream" > "$RUNNER_TEMP/draft-SHA256SUMS"
+          test -s "$RUNNER_TEMP/draft.vsix" || { echo "the download of the draft's .vsix asset is empty: nothing is published" >&2; exit 1; }
+          test -s "$RUNNER_TEMP/draft-SHA256SUMS" || { echo "the download of the draft's SHA256SUMS asset is empty: nothing is published" >&2; exit 1; }
+          digest="$(sha256sum -- "$RUNNER_TEMP/draft.vsix" | cut -d' ' -f1)"
+          # 1. the bytes GitHub holds for the asset have the digest GitHub names for it
+          test "sha256:$digest" = "${a[2]}" \
+            || { echo "the digest GitHub names for the asset ${a[1]} (${a[2]}) is not the SHA-256 of the bytes downloaded as that asset (sha256:$digest): nothing is published" >&2; exit 1; }
+          # 2. the SHA256SUMS asset names that digest for the .vsix by its name
+          awk -v d="$digest" -v n="${a[1]}" 'NR == 1 && $0 == d "  " n { ok = 1 } END { exit (ok && NR == 1) ? 0 : 1 }' "$RUNNER_TEMP/draft-SHA256SUMS" \
+            || { echo "the SHA256SUMS asset of the release $ID is not one line of the form of sha256sum (the digest, two spaces, the name) naming ${a[1]} with the digest $digest: nothing is published" >&2; exit 1; }
+          # 3. the last line of the notes is the line the draft job of this workflow writes: the run that created the draft and that digest
+          marker="$(jq -r '.body // ""' "$RUNNER_TEMP/draft.json" | grep -F '<!-- labview-package-bench release: run ' | tail -n 1)"
+          grep -Eqx '<!-- labview-package-bench release: run [0-9]+, package sha256 [0-9a-f]{64} -->' <<<"$marker" \
+            || { echo "the notes of the release $ID hold no line of the draft job of this workflow (read: '$marker'): nothing is published" >&2; exit 1; }
+          test "${marker#*package sha256 }" = "$digest -->" \
+            || { echo "the notes of the release $ID name the package sha256 ${marker#*package sha256 }, not the digest of its .vsix asset ($digest): nothing is published" >&2; exit 1; }
+          draft_run="${marker#*release: run }"
+          draft_run="${draft_run%%,*}"
+          # 4. the run the notes name is a dispatch of this workflow file
+          mapfile -t run < <(gh api "repos/$GH_REPO/actions/runs/$draft_run" --jq '(.path), (.event)')
+          test "${#run[@]}" = 2 && test "${run[0]}" = ".github/workflows/release.yml" && test "${run[1]}" = "workflow_dispatch" \
+            || { echo "the run $draft_run is not a dispatch of .github/workflows/release.yml (path ${run[0]:-none}, event ${run[1]:-none}): nothing is published" >&2; exit 1; }
+      - name: "Build the package of the released commit again and compare its entries (the CRC-32 and the name of every entry) with the draft's asset"
+        env:
+          PACKAGE: ${{ runner.temp }}/package
+        run: |
+          set -euo pipefail
+          # the fresh build: the gates and the package of the checked-out commit (its sources are the released commit's)
+          # the dependencies of the released commit are installed from its lock file; the script and the
+          # packer are read from the checked-out commit
+          test -f package.json
+          test -f package-lock.json
+          npm ci || { echo "npm ci failed: the dependencies of the released commit do not install from its lock file (the lines above are the answer of npm); nothing is published" >&2; exit 1; }
+          test -x ./node_modules/.bin/vsce
+          test -f .github/scripts/vsix-entries.py
+          # the same package command as the package job. The draft's asset was checked against the digest GitHub
+          # holds for it (the step before); the bytes of a second build are not compared with it, because two builds
+          # of one commit differ in their bytes (measured: different SHA-256) and agree in their entries
+          ./node_modules/.bin/vsce package --no-dependencies
+          shopt -s nullglob
+          fresh=( ./*.vsix )
+          test "${#fresh[@]}" = 1
+          # The entries of each package are listed by the archive reader of Python (the script
+          # .github/scripts/vsix-entries.py: the CRC-32 and the name of every entry, one per line, a name printed
+          # as it is, spaces included, so no entry can be misread); the sorted listings are compared: the draft's
+          # asset with the package job's artifact of this run and with the fresh build. Two builds of one commit
+          # differ in their bytes (measured: different SHA-256) and agree in their entries.
+          artifact=( "$PACKAGE"/*.vsix )
+          test "${#artifact[@]}" = 1
+          python3 .github/scripts/vsix-entries.py "$RUNNER_TEMP/draft.vsix" | LC_ALL=C sort > "$RUNNER_TEMP/l1"
+          python3 .github/scripts/vsix-entries.py "${artifact[0]}" | LC_ALL=C sort > "$RUNNER_TEMP/l3"
+          python3 .github/scripts/vsix-entries.py "${fresh[0]}" | LC_ALL=C sort > "$RUNNER_TEMP/l2"
+          test -s "$RUNNER_TEMP/l1"
+          cmp "$RUNNER_TEMP/l1" "$RUNNER_TEMP/l3" || { echo "the package job's artifact of this run differs from the draft's asset in the entries listed above" >&2; exit 1; }
+          cmp "$RUNNER_TEMP/l1" "$RUNNER_TEMP/l2" || { echo "the fresh package differs from the draft's asset in the entries listed above" >&2; exit 1; }
+          echo "the fresh package holds the same $(wc -l < "$RUNNER_TEMP/l2") entries as the draft's asset"
+          echo "sha256 of the draft's asset: $(sha256sum -- "$RUNNER_TEMP/draft.vsix" | cut -d' ' -f1); of the fresh package: $(sha256sum -- "${fresh[0]}" | cut -d' ' -f1)"
+      - name: Publish the draft (the draft flag set to false through the API) and read back a published, immutable release with two assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ID: ${{ steps.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/releases/$ID" --jq '.draft | tostring')" = true \
+            || { echo "the release $ID is no longer a draft: nothing is published" >&2; exit 1; }
+          # the request body is JSON written here (the boolean false), not a form field. gh's exit status and the
+          # draft flag in the answer are both checked: a failed request or an answer other than false stops the step.
+          # The request's method is PATCH (-X PATCH, the first argument of gh api): it updates the one release named
+          # by its id and creates no release. The body is a file of the runner's temp folder, written by printf
+          # (--input reads a request body from a file); no pipe stands between the two commands.
+          printf '{"draft": false}\n' > "$RUNNER_TEMP/publish-body.json"
+          patch_answer="$(gh api -X PATCH "repos/$GH_REPO/releases/$ID" --input "$RUNNER_TEMP/publish-body.json" --jq '.draft | tostring')" \
+            || { echo "the PATCH of the draft flag of the release $ID failed: gh's exit status is $? and its message stands above; nothing is read back as published" >&2; exit 1; }
+          test "$patch_answer" = false || { echo "the answer of the PATCH of the release $ID names the draft flag $patch_answer, not false" >&2; exit 1; }
+          # Read back once, by the same id, in one request: three lines (draft flag, immutable flag, count of assets),
+          # each compared on its own line, so a release that is still a draft, is not immutable, or holds another
+          # number of assets fails this step.
+          mapfile -t published < <(gh api "repos/$GH_REPO/releases/$ID" --jq '(.draft | tostring), (.immutable | tostring), (.assets | length | tostring)')
+          test "${#published[@]}" = 3 || { echo "the read of the release $ID after the publication gives ${#published[@]} lines, three are required" >&2; exit 1; }
+          test "${published[0]}" = false || { echo "the release $ID is still a draft after the PATCH (draft ${published[0]})" >&2; exit 1; }
+          test "${published[1]}" = true || { echo "the release $ID is not immutable after the publication (immutable ${published[1]})" >&2; exit 1; }
+          test "${published[2]}" = 2 || { echo "the release $ID holds ${published[2]} assets after the publication, two are required" >&2; exit 1; }
+          echo "published: release $ID, draft ${published[0]}, immutable ${published[1]}, ${published[2]} assets"
+
+  check:
+    name: check the three workflow files of this folder parse as YAML (on a pull request; the hosted image carries Python and PyYAML)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # the check is a script file of this repository (.github/scripts/check-workflows.py): no Python code is
+      # passed as a string on the command line
+      - name: Each of the three workflow files parses as YAML and names its jobs
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-workflows.py release.yml release-verify.yml vip-distribution.yml

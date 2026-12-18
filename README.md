@@ -146,6 +146,80 @@ the install **reboot-pending**, so VIPM does not discover it (a reboot the conta
 required to finalize it) — which is why baking 32-bit LabVIEW into the base image is the supported
 route.
 
+## Publish a release (GitHub Actions)
+
+Three workflow files under [`.github/workflows/`](.github/workflows/) cover publication; none creates, signs or
+pushes a tag (the owner signs the tag with his SSH key), and each writes only on an explicit dispatch.
+
+| File | Runs when | What it does |
+| --- | --- | --- |
+| `release.yml` (workflow `release`) | Dispatch with an `action`, and on a pull request that changes one of its own files | `candidate`: checks the branch (`npm ci`, `npm run check`, `npm test`), packages the extension (`vsce package --no-dependencies`; the package declares no runtime dependency) at the named commit, and offers the `.vsix` and `SHA256SUMS` as the artifact `package`. `draft`: the same package, then a draft release with the two assets. `publish`: checks the draft's asset against a package built again at the released commit, then publishes the draft. On a pull request only the candidate job and a YAML parse of the three files run. |
+| `release-verify.yml` (workflow `release verify`) | A release is published, or dispatch with a tag | Reads the published release: the tag's SSH signature (the repository variable `RELEASE_SIGNERS` holds the signer's allowed-signers line), a published immutable release with two assets, the `.vsix` against its `SHA256SUMS` line, the publisher, id and version of the manifest against `package.json` at the tag's commit, and no source, test, container or repository file in the package. Read-only. |
+| `vip-distribution.yml` (reusable, `workflow_call`) | Called by a workflow of a repository that carries a `.vipb` or `.pbs` build spec | Builds the VI package (`.vip`) or NI package (`.nipkg`) with the VIPM CLI on a runner named by its labels (default: a self-hosted Windows runner with LabVIEW and VIPM, the `native-windows` route above), and offers the package, its bill of materials (a VI package only; the section below) and `SHA256SUMS` as the artifact `vip`. VIPM Pro is activated only when the caller passes `VIPM_SERIAL_NUMBER`, `VIPM_FULL_NAME` and `VIPM_EMAIL`; otherwise VIPM Community Edition builds, which requires the build spec to be in a public git repository. |
+
+A repository that carries a `.vipb` calls the reusable workflow from its own release workflow:
+
+```yaml
+jobs:
+  vip:
+    uses: svelderrainruiz/labview-package-bench/.github/workflows/vip-distribution.yml@main
+    with:
+      ref: ${{ github.ref_name }}
+      spec: src/my-library.vipb
+```
+
+**Status:** written, not yet run in this repository. This repository carries no `.vipb` (it is the extension that
+builds packages elsewhere), so `vip-distribution.yml` has no caller here and no `.vip` has been built by a workflow;
+a `.vip` build in GitHub's hosted Linux container failed in the owner's reference repository, so the reusable workflow
+waits for a self-hosted Windows runner with LabVIEW and VIPM (the labels above). No dispatch of `release` or
+`release verify` has been run in this repository; the proof of the files today is the pull-request run (the
+candidate job and the YAML parse of the three files) and a run of the package check's commands on a
+package built on a workstation (its entries listed, the manifest equal to `package.json`, `SHA256SUMS` verified).
+The package is built with `--no-dependencies` because the listing of npm that `vsce` otherwise uses
+came back empty on a workstation whose path holds a folder that npm masks; two builds of one
+commit differ in their bytes and agree in their entries (CRC-32 and name), which the publish
+job compares.
+
+## SBOM report of a VI package (CycloneDX)
+
+A VI package built by `vip-distribution.yml` is delivered with its bill of materials, a CycloneDX 1.5 JSON document
+(`<package name>-<version>.cdx.json`, named after the built `.vip`), written by
+[`.github/scripts/sbom-report.py`](.github/scripts/sbom-report.py) (Python 3, standard library only):
+
+- `read-vip <package>.vip` reads the `spec` entry of the built package: its name, its version and the packages it
+  requires (the `Requires` line of the spec).
+- `build --vip <package>.vip --inventory <inventory.json> [--vipb <spec>] [--revision <sha>] [--repo <url>] [--vipm-version <version>] --output <file>`
+  writes the document: the package is the root component (`pkg:vipm/<name>@<version>`, the SHA-256 of the `.vip`, the
+  build spec, the target, the checked-out revision and the repository as its properties and its `vcs` reference); each
+  package it requires is a component, found by name in the inventory `vipm list --installed --labview-version <year> --json`
+  writes for the runner (`pkg:vipm/<name>@<installed version>`, the display name and the source `installed-inventory`);
+  the dependency graph joins the root to each required package. A required package that the inventory does not list
+  ends the build with exit 1 and its name; nothing is written.
+- `check <file>` checks the document against its contract (CycloneDX, version 1.5, a `urn:uuid` serial number, a root
+  component whose bom-ref is its purl, every component's bom-ref its purl, unique bom-refs, SHA-256 digests of 64 hex
+  characters, every reference of the graph a component of the document, the root reaching the required packages and
+  nothing else) and ends with exit 0, or 1 with the failed rules named.
+
+The inventory is that of the runner's LabVIEW version of the build, so the document names the packages the package
+was built against, not the packages of a developer's machine. The contract of the document (the root component per
+built package, the required packages as components matched by name from the VIPM inventory, the purls `pkg:vipm/…`,
+the graph root to component) follows the artifact contract of
+[VITechnologies/SandboxSBOMReporting](https://github.com/VITechnologies/SandboxSBOMReporting) (BSD-3-Clause); the
+script is written for this repository in Python and shares no code with it. The tests are
+`tests/python/test_sbom_report.py` (`python -m unittest discover -s tests/python -p "test_*.py"`: a package built
+with a spec in a temporary folder, the round trip build and check, a required package missing from the inventory, a
+reference outside the document).
+
+**Status:** measured on a workstation with VIPM 2026.3.2 Professional and LabVIEW 2026, not yet run by a workflow.
+`vipm list --installed --labview-version 2026 --json` answered 132 installed packages (26944 bytes, 2 s); for a
+package of the VIPM cache with one required package the document was 2388 bytes and the build, the check and the
+inventory together took 0.8 s (exit 0); a package whose required package was removed from the inventory was refused
+with its name (exit 1). No self-hosted Windows runner is registered for this repository yet, so no package has been
+built and reported by `vip-distribution.yml` on GitHub; the `.vipb` route of the reusable workflow is the one that
+produces the document. An NI package (`.pbs`) gets no document from this workflow. The CLI command `vipm sbom`
+(CycloneDX or SPDX) is the alternative for a manifest (`vipm.toml`), a `.vipc` or a `.lvproj`; it takes no `.vipb`
+and no built `.vip`, which is why the workflow reads the built package instead.
+
 ## Development
 
 ```bash
