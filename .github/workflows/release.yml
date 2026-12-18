@@ -1,0 +1,231 @@
+# A release of this repository carries the extension package built from its released commit: one .vsix file and
+# SHA256SUMS (one line). No job of this workflow creates, signs or pushes a tag: the tag is signed and pushed by the
+# operator before the publication (a draft release makes no tag).
+# Dispatched with action = candidate (build and check the package of a commit; read-only), draft (create the draft
+# release of the tag the dispatch names, at the commit it names, with the package and the notes file it names) or
+# publish (build the package again, compare it with the draft's asset and publish the release).
+# On a pull request that changes one of the three workflow files, the package manifest, the publish ignore file or
+# the publish guard, the package job and a YAML parse of the three workflow files run: the pull request carries the
+# proof of the workflow, and a dispatch cannot (a dispatched workflow runs the file of the default branch).
+# Every job checks out the head of the default branch with the full history of every branch and tag; the released
+# commit and the tag are read from that history. A tag given as the input tag names the released commit and must be
+# an annotated tag whose SSH signature is good (git tag -v).
+# Precondition of the actions draft and publish: the repository variable RELEASE_SIGNERS holds the release signer's
+# public key line in the form of an allowed signers file ("<name> ssh-ed25519 <key>"), set by the owner of the
+# repository (gh variable set RELEASE_SIGNERS --body "<line>" --repo <owner>/<repository>); a run of either action
+# ends with a message while the variable is empty, because a tag whose signature nobody can verify is not released.
+# The action candidate and the run on a pull request need no variable.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "candidate: build and check the package of a commit; draft: create the draft release at a commit; publish: publish the draft"
+        type: choice
+        options: [candidate, draft, publish]
+        required: true
+      commit:
+        description: "The released commit (a full 40-character SHA, on a branch or a tag of the repository). Empty: the head of the default branch."
+        type: string
+        required: false
+        default: ""
+      tag:
+        description: "The release tag (vX.Y.Z), required for the actions draft and publish: a run of either action ends with a message when the tag is empty; the commit the tag names is the released commit"
+        type: string
+        required: false
+        default: ""
+      notes:
+        description: "For draft: the path of the release notes file, read at the released commit"
+        type: string
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/workflows/release-verify.yml
+      - .github/workflows/vip-distribution.yml
+      - package.json
+      - .vscodeignore
+      - scripts/guardPublishSecrets.js
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time per action (a dispatch); the runs of one pull request (its head
+  # branch) wait for each other in their own group; no run is ever cancelled.
+  group: release-${{ inputs.action || github.head_ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: build and check the extension package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "Set up Node 24"
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: "The repository variable RELEASE_SIGNERS holds the release signer's public key line (the precondition of a run that names a tag: a tag whose signature nobody can verify is not released)"
+        if: inputs.tag != ''
+        env:
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNERS}" ]; then
+            echo "the repository variable RELEASE_SIGNERS is empty: the owner of the repository sets it to the public key line of the release signer (gh variable set RELEASE_SIGNERS --body \"<name> ssh-ed25519 <key>\" --repo $GH_REPOSITORY)" >&2
+            exit 1
+          fi
+          printf '%s\n' "$RELEASE_SIGNERS" > "$RUNNER_TEMP/allowed_signers"
+      - name: "A tag given as input is an annotated tag whose SSH signature is good for a key of the repository variable RELEASE_SIGNERS (git in its ssh format, the allowed signers file)"
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+          SSH_AUTH_SOCK: ""
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          if [ "$(git cat-file -t "$TAG" 2>/dev/null)" != tag ]; then
+            echo "$TAG is not an annotated tag of this checkout, which fetches every tag" >&2
+            exit 1
+          fi
+          # The tag object must carry an SSH signature (the release tags of this repository are signed with an SSH
+          # key; the verification below reads SSH signatures only, against the allowed signers file): a tag object
+          # without an SSH signature block, signed with OpenPGP or not signed, is refused here with a message.
+          git cat-file -p "$TAG^{tag}" | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----' \
+            || { echo "the tag object $TAG carries no SSH signature (this workflow verifies SSH-signed tags only)" >&2; exit 1; }
+          # the two -c options set the ssh signature format and the allowed signers file for this one command; no
+          # global git configuration is read or written (git 2.34 or later reads SSH signatures; the runner's git is listed).
+          # A verification reads the public key of the allowed signers file only: no private key, no SSH agent (SSH_AUTH_SOCK is
+          # empty for this step) and no known_hosts entry is read or needed.
+          git --version
+          # the exit status of git tag -v alone decides (0: the signature is good for a key of the file; 1: any other
+          # case); its output is printed, so the reason of a refusal stands in the log
+          if git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" \
+            tag -v "$TAG" > "$RUNNER_TEMP/tag-verify.txt" 2>&1; then
+            cat "$RUNNER_TEMP/tag-verify.txt"
+            echo "the tag $TAG carries a good SSH signature for a key of the repository variable RELEASE_SIGNERS"
+          else
+            cat "$RUNNER_TEMP/tag-verify.txt" >&2
+            echo "git tag -v refused the signature of the tag $TAG (status $?): no key of RELEASE_SIGNERS signed it, or the tag is not annotated" >&2
+            exit 1
+          fi
+      - name: "The commit this run releases (the commit an input tag names; otherwise an empty input means the head of the default branch)"
+        id: sha
+        env:
+          COMMIT: ${{ inputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TAG" ]; then
+            sha="$(git rev-parse --verify "$TAG^{commit}" 2>/dev/null)" || { echo "the tag $TAG names no commit of this checkout" >&2; exit 1; }
+          else
+            sha="${COMMIT:-$(git rev-parse HEAD)}"
+          fi
+          git cat-file -e "$sha^{commit}" 2> /dev/null \
+            || { echo "the released commit $sha is not a commit of this checkout (a full 40-character SHA on a branch or a tag of the repository is expected)" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: "The gates of the released commit (type-check and tests in a worktree of that commit)"
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/released" "$SHA"
+          cd "$RUNNER_TEMP/released"
+          npm ci
+          npm run check
+          npm test
+      - name: "Build the package (the publish guard and the compile run as the vscode:prepublish script of vsce package, which writes one .vsix file into the worktree)"
+        id: build
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/released"
+          # the guard of the publish refuses a file that holds a credential before the package is built
+          # --no-dependencies: package.json declares no runtime dependency (no dependencies field), so nothing is left out;
+          # the flag spares the package the listing of npm, which vsce uses to find the folders to pack
+          # (measured 18 December 2026: with the lockfile present on this workstation the listing came back empty and the build failed)
+          ./node_modules/.bin/vsce package --no-dependencies
+          shopt -s nullglob
+          vsix=( "$RUNNER_TEMP"/released/*.vsix )
+          test "${#vsix[@]}" = 1 || { echo "one .vsix file is expected in the worktree, found ${#vsix[@]}" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/package"
+          mv "${vsix[0]}" "$RUNNER_TEMP/package/"
+          cd "$RUNNER_TEMP/package"
+          # one line: the sha256 and the file name (sha256sum writes two spaces between them; the file ends with a new line)
+          sha256sum -- *.vsix > SHA256SUMS
+          echo "name=$(basename -- "${vsix[0]}")" >> "$GITHUB_OUTPUT"
+      - name: "Check the package: its manifest names the publisher and the version of package.json at the released commit, and it ships no source, test, container or repository file"
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+          VSIX: ${{ steps.build.outputs.name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/package"
+          test -s "$VSIX"
+          # the three values of the released commit's package.json, one per line
+          node -e 'const p = require(process.argv[1] + "/package.json"); console.log(p.publisher); console.log(p.name); console.log(p.version)' "$RUNNER_TEMP/released" > "$RUNNER_TEMP/expected"
+          mapfile -t e < "$RUNNER_TEMP/expected"
+          manifest="$(unzip -p -- "$VSIX" extension.vsixmanifest)"
+          # the Identity element of the manifest carries the three values as attributes
+          grep -q "Publisher=\"${e[0]}\"" <<<"$manifest"
+          grep -q "Id=\"${e[1]}\"" <<<"$manifest"
+          grep -q "Version=\"${e[2]}\"" <<<"$manifest"
+          # the package.json inside the package names the same version
+          test "$(unzip -p -- "$VSIX" extension/package.json | jq -r .version)" = "${e[2]}"
+          # the listing of the package (one line per entry) names no file of the sources, tests, container assets, scripts or workflows: the ignore file of the publish keeps them out
+          unzip -Z1 -- "$VSIX" > "$RUNNER_TEMP/listing"
+          while IFS= read -r entry; do
+            case "$entry" in
+              extension/src/*|extension/tests/*|extension/docker/*|extension/scripts/*|extension/.github/*)
+                echo "the package ships $entry, a file that the publish ignore file keeps out" >&2
+                exit 1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/listing"
+          grep -q '^extension.vsixmanifest$' "$RUNNER_TEMP/listing"
+          grep -q '^extension/package.json$' "$RUNNER_TEMP/listing"
+          (cd "$RUNNER_TEMP/package" && sha256sum --check --strict SHA256SUMS)
+          echo "checked: $VSIX, publisher ${e[0]}, version ${e[2]}, $(wc -l < "$RUNNER_TEMP/listing") entries"
+      - name: "Upload the artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: check the three workflow files of this folder parse as YAML (on a pull request; the hosted image carries Python and PyYAML)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: "Check out the repository"
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # the check is a script file of this repository (.github/scripts/check-workflows.py): no Python code is
+      # passed as a string on the command line
+      - name: Each of the three workflow files parses as YAML and names its jobs
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-workflows.py release.yml release-verify.yml vip-distribution.yml
