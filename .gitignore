@@ -12,3 +12,5 @@ docker/windows/vipm-setup.exe
 
 # Local VIPM Pro activation credentials for the docker-windows container.
 docker/windows/.env
+# Python byte code of the tests
+__pycache__/
