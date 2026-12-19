@@ -41,15 +41,17 @@ on:
         required: false
         default: "64"
     outputs:
+      # A workflow-call output is evaluated in the calling workflow, where the steps of this file do not exist;
+      # each value is read from the output the job below declares.
       package:
         description: "The file name of the built package"
-        value: ${{ steps.build.outputs.package }}
+        value: ${{ jobs.build.outputs.package }}
       sha256:
         description: "The sha256 of the built package"
-        value: ${{ steps.build.outputs.sha256 }}
+        value: ${{ jobs.build.outputs.sha256 }}
       sbom:
         description: "The file name of the bill of materials of the VI package (empty for an NI package)"
-        value: ${{ steps.sbom.outputs.sbom }}
+        value: ${{ jobs.build.outputs.sbom }}
 
 permissions:
   contents: read
