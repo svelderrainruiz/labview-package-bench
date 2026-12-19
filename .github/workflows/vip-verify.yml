@@ -1,0 +1,59 @@
+# The first caller of the reusable workflow `vip distribution` (vip-distribution.yml of this repository).
+# A dispatch names the commit, branch or tag that holds a build spec, the path of that spec and the labels of the
+# runner that carries LabVIEW and VIPM. The job `call` runs the reusable workflow; the job `read` waits for it
+# and prints the three values the call returns (the file name of the package, its sha256 and the file name of the
+# bill of materials), so that the log of a run shows what the calling workflow received; the step fails when the
+# package name or the sha256 is empty.
+# The package, the bill of materials and SHA256SUMS stay in the artifact `vip` that the reusable workflow uploads.
+name: vip verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The commit, branch or tag that holds the build spec"
+        type: string
+        required: true
+      spec:
+        description: "The path of the build spec at that ref (.vipb for a VI package, .pbs for an NI package)"
+        type: string
+        required: true
+      runner-labels:
+        description: "A JSON array of the labels of the runner that carries LabVIEW and VIPM"
+        type: string
+        required: false
+        default: '["self-hosted", "Windows", "X64", "labview-vipm"]'
+
+permissions:
+  contents: read
+
+jobs:
+  call:
+    uses: ./.github/workflows/vip-distribution.yml
+    with:
+      ref: ${{ inputs.ref }}
+      spec: ${{ inputs.spec }}
+      runner-labels: ${{ inputs.runner-labels }}
+  # The read job runs only after the call ended in success: GitHub skips a job whose needed job failed or was
+  # cancelled, and this job has no `if` that would run it otherwise. It prints three strings and needs neither
+  # LabVIEW nor VIPM, so it runs on a hosted runner; the package is built on the runner the dispatch names.
+  read:
+    needs: call
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # The read fails when the package name or the sha256 is empty, so a run cannot end in success without them;
+      # the bill of materials is empty by the reusable workflow's contract for an NI package (.pbs) and is printed
+      # as it was returned.
+      - name: "The three values the call returned (the step fails when the package name or the sha256 is empty)"
+        env:
+          PACKAGE: ${{ needs.call.outputs.package }}
+          SHA256: ${{ needs.call.outputs.sha256 }}
+          SBOM: ${{ needs.call.outputs.sbom }}
+        run: |
+          if [ -z "$PACKAGE" ]; then echo '::error::the call returned an empty package name'; exit 1; fi
+          if [ -z "$SHA256" ]; then echo '::error::the call returned an empty sha256'; exit 1; fi
+          echo "package=$PACKAGE"
+          echo "sha256=$SHA256"
+          echo "sbom=$SBOM"
